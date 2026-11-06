@@ -9,6 +9,7 @@
 | `firmware/rp2350/` | 独立 Pico SDK 工程，包含板级定义、PIO 程序和采集固件 |
 | `firmware/esp32/` | 独立 ESP-IDF 工程，固定目标为 ESP32-S3 |
 | `host/` | Python 协议、共享设备会话、Windows WinUSB / macOS libusb 客户端和 PyQt6 界面 |
+| `host/probe_server.py`、`host/probe_remote.py` | 本机 HTTP / WebSocket 服务与 Agent 网络客户端 |
 | `docs/`、`scripts/`、`tests/` | 项目文档、Windows / macOS 构建入口和回归测试 |
 | `build/rp2350/`、`build/esp32/` | 两套固件的本机构建输出 |
 | `build/macos/` | macOS 专用构建输出、ESP-IDF 依赖和本地配置（不提交） |
@@ -157,7 +158,7 @@ macOS 按 VID/PID 枚举，通过 USB 总线与设备地址生成会话路径；
 
 ### CLI 与 Agent 调用
 
-CLI 使用 Python 3.11 或更高版本；Windows 仅需标准库，macOS 需安装上述 USB 依赖。Agent 可直接执行以下命令，解析标准输出中的 JSON，也可在项目根目录导入 `host.probe_client.Client`，传入已打开的 `host.usb_transport.USB`。同一设备请在 GUI 断开后交给 CLI 或 Agent，以保证同一时刻只有一个会话消费 USB 回包。
+CLI 使用 Python 3.11 或更高版本；Windows 仅需标准库，macOS 需安装上述 USB 依赖。以下 `probe_cli.py` 命令直接打开 USB，需先关闭 GUI 或采集服务。与 GUI 同时使用的 Agent 请使用下一节的 `probe_remote.py`，共用服务持有的 USB 会话。
 
 ```powershell
 python .\host\probe_cli.py list
@@ -172,6 +173,24 @@ python .\host\probe_cli.py capture --rate 1000000 --samples 65536 --output captu
 
 日志保存为原始字节文件，并生成 `.jsonl` 块元数据和 `.meta.json` 会话信息。采样保存为打包字节文件与 `.json` 元数据，包含采集编号、实际采样率、GPIO定义和SHA256。每个采样点的bit0~3对应GP16~19；同一字节低四位为较早样本，高四位为下一样本。
 
+### Agent 本机 Socket 服务
+
+更新 GUI 依赖后正常启动 `host/probe_gui.py`，即同时启动 `http://127.0.0.1:8765/v1` 的 HTTP / WebSocket 服务。GUI 与 Agent 共用一个 USB 工作线程，串口支持多个订阅者，逻辑采集支持单个任务、缓存查询和下载。首次生成的令牌位于 `build/service/token`；每个请求需要 Bearer 鉴权。
+
+保持 GUI 连接设备，在另一个终端运行（Windows 使用 `.venv\Scripts\python.exe`）：
+
+```sh
+.venv/bin/python host/probe_remote.py info
+.venv/bin/python host/probe_remote.py log --seconds 10 --output build/uart.bin
+.venv/bin/python host/probe_remote.py capture --rate 1000000 --samples 65536 --output build/capture.bin
+```
+
+也可关闭 GUI，安装 `host/requirements-service.txt` 后运行 `.venv/bin/python host/probe_server.py --connect 0`，无界面提供同样接口。GUI 和无界面服务二选一启动；服务运行期间不要使用直连 USB 的 CLI。端口可用 `--port` 修改。
+
+服务连接设备后持续读取串口，GUI 的停止接收只停止自身显示，不影响 Agent。采集结果保留最近 16 条任务，重启服务后失效；事件提供有界补取，慢订阅者会收到缺口通知。详见 [Agent 服务 V1](docs/Agent服务V1.md)。
+
+分发给其他 Agent 时，运行 `python3 scripts/package-agent-kit.py`，生成 `build/distributions/agent-probe-agent-kit-v1/` 及同名 ZIP。工具包包含完整接口文档、网络客户端、可选服务端、GUI 和依赖清单；接收方从 `AGENT_START_HERE.md` 开始，连接已有服务时显式指定令牌文件路径。
+
 ### 逻辑 IO 采集与波形查看
 
 使用已刷写的 0.1.0 固件即可，无需为此功能重新刷写。连接目标信号到 GP16、GP17、GP18、GP19，并连接共地；这些引脚仅作输入，电压必须符合核心板 IO 规格。
@@ -182,7 +201,7 @@ python .\host\probe_cli.py capture --rate 1000000 --samples 65536 --output captu
 4. 调整“起点”和“显示点数”平移、放大波形。概览采用逐像素高低包络保留窄脉冲，放大后可逐点查看；时间轴零点为首样本，使用设备返回的实际平均采样率。
 5. “保存 BIN + 元数据”导出打包原始字节；“导出 CSV”生成 `sample,time_s,GP16,GP17,GP18,GP19` 六列。两种格式均生成同名追加 `.json` 的元数据文件，记录设备、采集参数和校验值。`sha256` 对应原始打包字节，`file_sha256` 对应实际导出文件。
 
-串口日志与逻辑采集在同一 USB 工作线程中串行调度，可以同时开启。采集和下载期间界面保持可操作，断开连接会取消任务并释放会话。波形保留最近一次成功结果；取消或错误不会覆盖它。
+串口日志与逻辑采集在同一 USB 工作线程中串行调度，可以同时开启；Agent 发起的任务也会显示到 GUI。采集和下载期间界面保持可操作，断开连接会取消任务并释放共享会话。波形保留最近一次成功结果；取消或错误不会覆盖它。
 
 CLI 的 `capture` 命令与 GUI 共用采集会话，检查设备能力、采集编号、数据偏移、长度与错误标志。现阶段为单次即时采集，尚未提供外部触发、循环采集、协议解码或连续流式逻辑采集。
 
@@ -207,7 +226,8 @@ CLI 的 `capture` 命令与 GUI 共用采集会话，检查设备能力、采集
 - Windows设备枚举脚本可运行；当前未发现对应WinUSB设备。
 - macOS 使用 libusb 完成 RP2350 实板枚举、INFO 和 STATUS 请求，读取到固件 0.1.0、150 MHz 系统时钟及 UART 状态。
 - UART 日志开启时，实板完成 25 MS/s、262144 点采集并读回 128 KiB，错误标志和协议坏帧数均为 0；另验证分数分频采样率、2 kS/s、取消及取消后重新采集。未连接已知码型源，尚未核对实际采样值与边沿时序。
-- 26 项回归测试通过，覆盖采集分块、编号校验、取消、超时、导出、界面任务清理、USB 故障处理及 Windows 传输层选择；无 PyQt6 时跳过可选界面测试。
+- 41 项回归测试通过，覆盖采集分块、取消、导出、共享 USB、事件补取与缺口、HTTP 鉴权、WebSocket 广播、缓存下载、网络客户端及 Windows 传输层选择；无相应依赖时跳过可选界面和服务测试。
+- 实板完成网络发起采集、双订阅完成通知、GUI 同步结果及 SHA256 校验；独立无界面服务和 `probe_remote.py` 也完成启动、采集下载与正常退出验证。实板串口订阅期间未接入已知数据源，字节广播与缺口处理由模拟设备测试覆盖。
 
 执行测试：
 
@@ -215,4 +235,4 @@ CLI 的 `capture` 命令与 GUI 共用采集会话，检查设备能力、采集
 python -m unittest discover -s tests -v
 ```
 
-这些验证不替代实板测试。尚未烧录验证WinUSB首次绑定、UART接收、PIO样本正确性、采样率、A2/A4输入表现或长时间并发完整性。建议上板后先执行 `info/status`，再用已知字节序列和独立GPIO码型源逐项验证。
+已完成 macOS 实板枚举与采集流程验证；Windows WinUSB 首次绑定、已知 UART 数据完整性、PIO 样本与实际采样率、A2/A4 输入表现及长时间并发完整性仍需进一步验证。建议使用已知字节序列和独立 GPIO 码型源逐项核对。

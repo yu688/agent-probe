@@ -1,7 +1,8 @@
 """Agent Probe 的 USB、串口接收和四路逻辑采集界面。"""
+import argparse
+import base64
 import codecs
 import sys
-import time
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFontDatabase, QTextCursor
@@ -10,14 +11,12 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QF
                              QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 if __package__:
-    from .probe_client import Client, decode_uart_event
-    from .usb_transport import USB, list_devices
-    from .logic_capture import CaptureSession, save_capture
+    from .device_service import DeviceService
+    from .logic_capture import save_capture
     from .logic_waveform import LogicWaveform
 else:
-    from probe_client import Client, decode_uart_event
-    from usb_transport import USB, list_devices
-    from logic_capture import CaptureSession, save_capture
+    from device_service import DeviceService
+    from logic_capture import save_capture
     from logic_waveform import LogicWaveform
 
 
@@ -34,145 +33,103 @@ class DeviceWorker(QObject):
     done = pyqtSignal()
     finished = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, service=None):
         super().__init__()
-        self.client = None
+        self.owns_service = service is None
+        self.service = service or DeviceService().start()
+        self.subscriber = self.service.bus.subscribe()
         self.active = False
-        self.pending = bytearray()
-        self.next_status = 0.0
-        self.capture_session = None
+        self.current_job = None
+        self.pending = []
         self.timer = QTimer(self)
         self.timer.setInterval(20)
         self.timer.timeout.connect(self.poll)
 
+    def _submit(self, action, argument=None, notify=True):
+        self.pending.append((self.service.submit(action, argument), action, notify))
+
     @pyqtSlot(str, object)
     def run_action(self, action, argument):
-        try:
-            if action == "scan":
-                self.devices.emit(list_devices())
-            elif action == "connect":
-                self.client = Client(USB(argument), self.collect)
-                self.refresh()
-            elif action == "refresh":
-                self.refresh()
-            elif action == "configure":
-                self.client.configure_uart(0, True, argument)
-                self.status.emit(self.client.status())
-            elif action == "stream":
-                self.set_stream(argument)
-            elif action == "disconnect":
-                self.disconnect()
-            elif action == "capture":
-                self.capture_session = CaptureSession(self.client, *argument)
-                self.capturing.emit(True)
-                self.capture_progress.emit(0, "正在采集 GP16～GP19…")
-                self.timer.start()
-            elif action == "cancel_capture":
-                self.cancel_capture()
-        except (OSError, RuntimeError, ValueError) as error:
-            self.fail(error)
-        finally:
+        self.timer.start()
+        if action == "stream":
+            self.active = bool(argument)
+            self.streaming.emit(self.active)
             self.done.emit()
-
-    def refresh(self):
-        self.info.emit(self.client.info())
-        self.status.emit(self.client.status())
-
-    def set_stream(self, enabled):
-        if enabled and not self.client.status()["uart"][0]["enabled"]:
-            self.failed.emit("通道 0 未启用，请先应用波特率。")
-            return
-        self.client.set_log_stream(enabled)
-        self.flush_logs()
-        self.active = enabled
-        self.streaming.emit(enabled)
-        if enabled:
-            self.next_status = time.monotonic() + 1
-            self.timer.start()
+        elif action == "configure":
+            self._submit(action, (0, True, argument))
+        elif action == "cancel_capture":
+            self._submit(action, self.current_job)
         else:
-            if self.capture_session is None:
-                self.timer.stop()
-            self.status.emit(self.client.status())
+            self._submit(action, argument)
 
-    def collect(self, frame):
-        if frame.channel == 0:
-            _, data = decode_uart_event(frame)
-            self.pending.extend(data)
-
-    def flush_logs(self):
-        if self.pending:
-            self.log_bytes.emit(bytes(self.pending))
-            self.pending.clear()
+    def apply_snapshot(self, snapshot):
+        self.info.emit(snapshot["info"])
+        if snapshot["status"] is not None:
+            self.status.emit(snapshot["status"])
+        self.current_job = snapshot["active_job"]
+        self.capturing.emit(self.current_job is not None)
+        if not snapshot["connected"]:
+            self.active = False
+            self.streaming.emit(False)
 
     @pyqtSlot()
     def poll(self):
-        # 唯一持有 USB 连接的线程在轮询、状态查询和按钮操作之间串行切换。
-        try:
-            if self.capture_session is not None:
-                session = self.capture_session
-                result = session.step()
-                if result is not None:
-                    self.capture_session = None
-                    self.capture_ready.emit(result)
-                    self.capturing.emit(False)
-                    if not self.active:
-                        self.timer.stop()
-                elif session.current["state"] == 2:
-                    progress = len(session.data) * 100 // session.current["bytes"]
-                    self.capture_progress.emit(progress, f"读取数据 {len(session.data):,} / {session.current['bytes']:,} B")
-                self.flush_logs()
-                return
-            if time.monotonic() >= self.next_status:
-                self.status.emit(self.client.status())
-                self.next_status = time.monotonic() + 1
-            else:
-                self.client.poll_events()
-            self.flush_logs()
-        except (OSError, RuntimeError, ValueError) as error:
-            self.fail(error)
-
-    def fail(self, error):
-        try:
-            self.disconnect(stop_stream=False)
-        except (OSError, RuntimeError, ValueError):
-            pass  # USB 已断开时取消命令也可能失败，仍需报告原始错误。
-        self.failed.emit(str(error))
-
-    def cancel_capture(self):
-        session, self.capture_session = self.capture_session, None
-        try:
-            if session is not None:
-                session.cancel()
-        finally:
-            self.capturing.emit(False)
-            self.capture_progress.emit(0, "已取消，本次不保留部分数据")
-            if not self.active:
-                self.timer.stop()
-
-    def disconnect(self, stop_stream=True):
-        self.timer.stop()
-        if self.client is not None:
+        pending, self.pending = self.pending, []
+        for future, action, notify in pending:
+            if not future.done():
+                self.pending.append((future, action, notify))
+                continue
             try:
-                if self.capture_session is not None:
-                    self.cancel_capture()
-                if self.active and stop_stream:
-                    self.client.set_log_stream(False)
+                result = future.result()
+                if action == "scan":
+                    self.devices.emit(result)
+                elif action in ("connect", "disconnect", "refresh", "snapshot"):
+                    self.apply_snapshot(result)
+                elif action == "configure":
+                    self.status.emit(result)
+                elif action == "result":
+                    self.capture_ready.emit(result)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.failed.emit(str(error))
             finally:
-                self.flush_logs()
-                try:
-                    self.client.transport.close()
-                finally:
-                    self.client = None
-                    self.active = False
-                    self.capture_session = None
-                    self.capturing.emit(False)
-                    self.streaming.emit(False)
-                    self.info.emit(None)
+                if notify:
+                    self.done.emit()
+        # 每个 Qt tick 有界处理，避免日志高峰占满界面事件循环。
+        for _ in range(64):
+            event = self.subscriber.pop()
+            if event is None:
+                break
+            kind = event["type"]
+            if kind == "device":
+                self.apply_snapshot(event["snapshot"])
+            elif kind == "status":
+                self.status.emit(event["status"])
+            elif kind == "uart" and self.active and event["channel"] == 0:
+                self.log_bytes.emit(base64.b64decode(event["data_base64"]))
+            elif kind == "capture":
+                job = event["job"]
+                running = job["state"] in ("capturing", "downloading")
+                self.current_job = job["job_id"] if running else None
+                self.capturing.emit(running)
+                if job["state"] == "completed":
+                    self._submit("result", job["job_id"], notify=False)
+                else:
+                    message = {"capturing": "正在采集 GP16～GP19…", "downloading": "正在读取采集数据…",
+                               "cancelled": "已取消，本次不保留部分数据", "failed": job.get("error", "采集失败")}
+                    self.capture_progress.emit(job["progress"], message[job["state"]])
+            elif kind == "gap":
+                self.failed.emit("界面事件队列发生缺口；请刷新设备状态，Agent 可按事件游标补取。")
+                self._submit("snapshot", notify=False)
+            elif kind == "error":
+                self.failed.emit(event["message"])
 
     @pyqtSlot()
     def shutdown(self):
+        self.timer.stop()
+        self.service.bus.unsubscribe(self.subscriber)
         try:
-            self.disconnect()
+            if self.owns_service:
+                self.service.close()
         except (OSError, RuntimeError, ValueError) as error:
             self.failed.emit(str(error))
         finally:
@@ -183,7 +140,7 @@ class ProbeWindow(QMainWindow):
     action = pyqtSignal(str, object)
     shutdown = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, service=None, endpoint=None, token_file=None):
         super().__init__()
         self.setWindowTitle("Agent Probe · 串口与逻辑采集")
         self.resize(1000, 780)
@@ -205,6 +162,10 @@ class ProbeWindow(QMainWindow):
         for button in (self.scan_button, self.connect_button, self.refresh_button):
             device_row.addWidget(button)
         layout.addLayout(device_row)
+        if endpoint:
+            api_label = QLabel(f"Agent API：{endpoint}/v1    令牌文件：{token_file}")
+            api_label.setWordWrap(True)
+            layout.addWidget(api_label)
 
         info_group = QGroupBox("USB 设备信息")
         info_form = QFormLayout(info_group)
@@ -299,7 +260,7 @@ class ProbeWindow(QMainWindow):
         self.save_csv.clicked.connect(lambda: self.save_result(True))
 
         self.thread = QThread(self)
-        self.worker = DeviceWorker()
+        self.worker = DeviceWorker(service)
         self.worker.moveToThread(self.thread)
         self.action.connect(self.worker.run_action)
         self.shutdown.connect(self.worker.shutdown)
@@ -474,10 +435,28 @@ class ProbeWindow(QMainWindow):
 
 
 def main():
-    app = QApplication(sys.argv)
-    window = ProbeWindow()
-    window.show()
-    return app.exec()
+    if __package__:
+        from .probe_server import ServerThread, load_token, DEFAULT_TOKEN_FILE
+    else:
+        from probe_server import ServerThread, load_token, DEFAULT_TOKEN_FILE
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--token-file", default=DEFAULT_TOKEN_FILE)
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port 需为 1～65535")
+    service = DeviceService().start()
+    server = None
+    try:
+        server = ServerThread(service, load_token(args.token_file), args.port).start()
+        app = QApplication([sys.argv[0]])
+        window = ProbeWindow(service, f"http://127.0.0.1:{server.port}", args.token_file)
+        window.show()
+        return app.exec()
+    finally:
+        if server is not None:
+            server.close()
+        service.close()
 
 
 if __name__ == "__main__":

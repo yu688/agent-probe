@@ -1,68 +1,77 @@
-"""可选 PyQt6 测试：采集任务调度、取消和断连清理。"""
+"""可选 PyQt6 测试：GUI 与网络共用的核心、取消及本地显示控制。"""
 import os
 from pathlib import Path
 import sys
+import time
 import unittest
-from unittest.mock import Mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "host"))
-from test_logic_capture import CaptureDevice
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
+from test_device_service import make_service
 try:
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     from PyQt6.QtWidgets import QApplication
     from probe_gui import DeviceWorker
 except ImportError:
     QApplication = None
 
 
-@unittest.skipIf(QApplication is None, "安装 GUI 依赖后执行界面测试")
+@unittest.skipIf(QApplication is None, '安装 GUI 依赖后执行界面测试')
 class LogicWorkerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.worker = DeviceWorker()
-        self.device = CaptureDevice()
-        self.device.transport = Mock()
-        self.worker.client = self.device
-        self.addCleanup(self.worker.timer.stop)
+        self.service, self.transports = make_service()
+        self.worker = DeviceWorker(self.service)
+        self.service.submit('connect', 'fake-usb').result(timeout=2)
+        self.addCleanup(self.service.close)
+        self.addCleanup(self.worker.shutdown)
 
-    def test_download_completes_and_stops_timer(self):
-        results, states = [], []
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            self.worker.poll()
+            if predicate():
+                return
+            time.sleep(0.01)
+        self.fail('GUI event was not delivered')
+
+    def test_network_capture_delivers_same_result_to_gui(self):
+        results = []
         self.worker.capture_ready.connect(results.append)
-        self.worker.capturing.connect(states.append)
-        self.worker.run_action("capture", (1000000, 4096))
-        for _ in range(5):
-            if self.worker.capture_session is not None:
-                self.worker.poll()
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].data, self.device.data)
-        self.assertEqual(states, [True, False])
-        self.assertFalse(self.worker.timer.isActive())
+        job = self.service.submit('capture', (1000000, 4096)).result(timeout=2)
+        self.wait_for(lambda: bool(results))
+        self.assertIs(results[0], self.service.submit('result', job['job_id']).result())
+        self.assertEqual(len(results[0].data), 2048)
 
-    def test_cancel_keeps_uart_polling_alive(self):
-        self.worker.active = True
-        self.worker.run_action("capture", (2000, 262144))
-        self.worker.run_action("cancel_capture", None)
-        self.assertEqual(self.device.state, 3)
-        self.assertIsNone(self.worker.capture_session)
-        self.assertTrue(self.worker.timer.isActive())
+    def test_gui_cancel_uses_current_shared_job(self):
+        self.transports[0].hold.set()
+        job = self.service.submit('capture', (2000, 262144)).result(timeout=2)
+        self.wait_for(lambda: self.worker.current_job == job['job_id'])
+        self.worker.run_action('cancel_capture', None)
+        self.wait_for(lambda: self.worker.current_job is None)
+        self.assertEqual(self.service.submit('job', job['job_id']).result()['state'], 'cancelled')
 
-    def test_disconnect_during_download_releases_usb(self):
-        errors = []
-        self.worker.failed.connect(errors.append)
-        self.worker.run_action("capture", (2000, 4096))
-        self.worker.poll()
-        self.device.request = Mock(side_effect=OSError("USB removed"))
-        self.worker.poll()
-        self.assertEqual(errors, ["USB removed"])
-        self.assertIsNone(self.worker.client)
-        self.assertIsNone(self.worker.capture_session)
-        self.assertFalse(self.worker.timer.isActive())
-        self.device.transport.close.assert_called_once()
+    def test_gui_stop_display_does_not_stop_agent_uart(self):
+        logs = []
+        self.worker.log_bytes.connect(logs.append)
+        subscriber = self.service.bus.subscribe()
+        self.worker.run_action('stream', False)
+        self.transports[0].events.put((0, b'agent-only'))
+        deadline = time.monotonic() + 2
+        event = None
+        while time.monotonic() < deadline:
+            candidate = subscriber.pop()
+            self.worker.poll()
+            if candidate and candidate['type'] == 'uart':
+                event = candidate
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(event)
+        self.assertEqual(logs, [])
+        self.assertEqual(self.service.submit('snapshot').result()['status']['streaming'], 1)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()
