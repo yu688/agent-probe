@@ -24,9 +24,18 @@ class CaptureResult:
     capture: dict
     device: dict
 
+    @property
+    def channels(self):
+        return 8 if self.device["capabilities"] & 8 else 4
+
+    def samples(self):
+        return self.data if self.channels == 8 else unpack_samples(self.data)
+
     def metadata(self):
-        return {"device": self.device, "capture": self.capture, "pins": [16, 17, 18, 19],
-                "packing": "每字节低四位为较早样本，高四位为下一样本",
+        return {"device": self.device, "capture": self.capture, "pins": list(range(16, 16 + self.channels)),
+                "valid_mask": (1 << self.channels) - 1,
+                "sample_format": "u8" if self.channels == 8 else "packed4",
+                "packing": "每字节一个八路采样点" if self.channels == 8 else "每字节低四位为较早样本，高四位为下一样本",
                 "timestamp_kind": "CPU启动和完成标记，非精确采样沿",
                 "sha256": hashlib.sha256(self.data).hexdigest()}
 
@@ -59,7 +68,8 @@ class CaptureSession:
     def _validate(self):
         c = self.current
         if (c["capture_id"] != self.capture_id or not self.capture_id or
-                c["samples"] != self.samples or c["bytes"] != self.samples // 2 or
+                c["samples"] != self.samples or
+                c["bytes"] != (self.samples if self.device["capabilities"] & 8 else self.samples // 2) or
                 c["requested_rate"] != self.rate or not 0 < c["actual_rate"] <= self.rate):
             raise ValueError("采集编号或采样参数与请求不匹配")
         if c["state"] not in (1, 2) or c["flags"]:
@@ -101,14 +111,14 @@ def save_capture(result, path, as_csv=False):
     if as_csv:
         output = io.StringIO(newline="")
         writer = csv.writer(output)
-        writer.writerow(["sample", "time_s", "GP16", "GP17", "GP18", "GP19"])
+        writer.writerow(["sample", "time_s", *[f"GP{pin}" for pin in result.metadata()["pins"]]])
         rate = result.capture["actual_rate"]
-        for index, sample in enumerate(unpack_samples(data)):
+        for index, sample in enumerate(result.samples()):
             writer.writerow([index, format(index / rate, ".12g"),
-                             *((sample >> channel) & 1 for channel in range(4))])
+                             *((sample >> channel) & 1 for channel in range(result.channels))])
         data = output.getvalue().encode("utf-8")
     path.write_bytes(data)
     metadata = result.metadata()
-    metadata["format"] = "csv" if as_csv else "packed-bin"
+    metadata["format"] = "csv" if as_csv else ("u8-bin" if result.channels == 8 else "packed-bin")
     metadata["file_sha256"] = hashlib.sha256(data).hexdigest()
     Path(str(path) + ".json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")

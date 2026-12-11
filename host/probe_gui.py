@@ -1,4 +1,4 @@
-"""Agent Probe 的 USB、串口接收和四路逻辑采集界面。"""
+"""Agent Probe 的 USB、串口接收、八路逻辑采集和 Socket 共享界面。"""
 import codecs
 import sys
 import time
@@ -14,11 +14,13 @@ if __package__:
     from .usb_transport import USB, list_devices
     from .logic_capture import CaptureSession, save_capture
     from .logic_waveform import LogicWaveform
+    from .data_server import DataServer, SharedData
 else:
     from probe_client import Client, decode_uart_event
     from usb_transport import USB, list_devices
     from logic_capture import CaptureSession, save_capture
     from logic_waveform import LogicWaveform
+    from data_server import DataServer, SharedData
 
 
 class DeviceWorker(QObject):
@@ -34,8 +36,9 @@ class DeviceWorker(QObject):
     done = pyqtSignal()
     finished = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, shared=None):
         super().__init__()
+        self.shared = shared if shared is not None else SharedData()
         self.client = None
         self.active = False
         self.pending = bytearray()
@@ -57,7 +60,7 @@ class DeviceWorker(QObject):
                 self.refresh()
             elif action == "configure":
                 self.client.configure_uart(0, True, argument)
-                self.status.emit(self.client.status())
+                self.publish_status()
             elif action == "stream":
                 self.set_stream(argument)
             elif action == "disconnect":
@@ -65,7 +68,7 @@ class DeviceWorker(QObject):
             elif action == "capture":
                 self.capture_session = CaptureSession(self.client, *argument)
                 self.capturing.emit(True)
-                self.capture_progress.emit(0, "正在采集 GP16～GP19…")
+                self.capture_progress.emit(0, "正在采集逻辑信号…")
                 self.timer.start()
             elif action == "cancel_capture":
                 self.cancel_capture()
@@ -75,8 +78,15 @@ class DeviceWorker(QObject):
             self.done.emit()
 
     def refresh(self):
-        self.info.emit(self.client.info())
-        self.status.emit(self.client.status())
+        info = self.client.info()
+        self.shared.set_device(info)
+        self.info.emit(info)
+        self.publish_status()
+
+    def publish_status(self):
+        status = self.client.status()
+        self.shared.set_status(status)
+        self.status.emit(status)
 
     def set_stream(self, enabled):
         if enabled and not self.client.status()["uart"][0]["enabled"]:
@@ -92,11 +102,12 @@ class DeviceWorker(QObject):
         else:
             if self.capture_session is None:
                 self.timer.stop()
-            self.status.emit(self.client.status())
+            self.publish_status()
 
     def collect(self, frame):
+        _, data = decode_uart_event(frame)
+        self.shared.append_log(frame.channel, data)
         if frame.channel == 0:
-            _, data = decode_uart_event(frame)
             self.pending.extend(data)
 
     def flush_logs(self):
@@ -113,6 +124,7 @@ class DeviceWorker(QObject):
                 result = session.step()
                 if result is not None:
                     self.capture_session = None
+                    self.shared.set_capture(result)
                     self.capture_ready.emit(result)
                     self.capturing.emit(False)
                     if not self.active:
@@ -123,7 +135,7 @@ class DeviceWorker(QObject):
                 self.flush_logs()
                 return
             if time.monotonic() >= self.next_status:
-                self.status.emit(self.client.status())
+                self.publish_status()
                 self.next_status = time.monotonic() + 1
             else:
                 self.client.poll_events()
@@ -168,6 +180,7 @@ class DeviceWorker(QObject):
                     self.capturing.emit(False)
                     self.streaming.emit(False)
                     self.info.emit(None)
+                    self.shared.set_device(None)
 
     @pyqtSlot()
     def shutdown(self):
@@ -192,6 +205,8 @@ class ProbeWindow(QMainWindow):
         self.capture_supported = False
         self.capture_result = None
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.shared = SharedData()
+        self.data_server = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -205,6 +220,16 @@ class ProbeWindow(QMainWindow):
         for button in (self.scan_button, self.connect_button, self.refresh_button):
             device_row.addWidget(button)
         layout.addLayout(device_row)
+        sharing = QHBoxLayout()
+        sharing.addWidget(QLabel("本机数据共享 127.0.0.1"))
+        self.share_port = QSpinBox()
+        self.share_port.setRange(1024, 65535)
+        self.share_port.setValue(8765)
+        sharing.addWidget(self.share_port)
+        self.share_button = QPushButton("开始共享")
+        sharing.addWidget(self.share_button)
+        sharing.addStretch()
+        layout.addLayout(sharing)
 
         info_group = QGroupBox("USB 设备信息")
         info_form = QFormLayout(info_group)
@@ -242,9 +267,9 @@ class ProbeWindow(QMainWindow):
         tabs.addTab(uart_group, "串口日志")
         logic = QWidget()
         logic_layout = QVBoxLayout(logic)
-        hint = QLabel("GP16～GP19 · 四路输入 · 定长即时采集 · 与目标共地，输入电压需符合核心板 IO 规格")
-        hint.setWordWrap(True)
-        logic_layout.addWidget(hint)
+        self.logic_hint = QLabel("GP16～GP23 · 八路输入 · 定长即时采集 · 与目标共地，输入电压需符合核心板 IO 规格")
+        self.logic_hint.setWordWrap(True)
+        logic_layout.addWidget(self.logic_hint)
         row = QHBoxLayout()
         self.capture_rate = QSpinBox()
         self.capture_rate.setRange(2000, 25000000)
@@ -297,9 +322,10 @@ class ProbeWindow(QMainWindow):
         self.view_count.valueChanged.connect(self.update_waveform)
         self.save_bin.clicked.connect(lambda: self.save_result(False))
         self.save_csv.clicked.connect(lambda: self.save_result(True))
+        self.share_button.clicked.connect(self.toggle_sharing)
 
         self.thread = QThread(self)
-        self.worker = DeviceWorker()
+        self.worker = DeviceWorker(self.shared)
         self.worker.moveToThread(self.thread)
         self.action.connect(self.worker.run_action)
         self.shutdown.connect(self.worker.shutdown)
@@ -368,6 +394,9 @@ class ProbeWindow(QMainWindow):
         if info:
             self.capture_rate.setMaximum(info["max_rate"])
             self.capture_samples.setMaximum(info["max_samples"])
+            channels = 8 if info["capabilities"] & 8 else 4
+            self.logic_hint.setText(f"GP16～GP{15 + channels} · {channels} 路输入 · 定长即时采集 · "
+                                    "与目标共地，输入电压需符合核心板 IO 规格")
         for key, label in self.info_labels.items():
             value = info[key] if self.connected else "—"
             if key == "capabilities" and self.connected:
@@ -381,6 +410,20 @@ class ProbeWindow(QMainWindow):
             self.counters.setText("等待连接")
         self.statusBar().showMessage("已连接" if self.connected else "已断开")
         self.update_controls()
+
+    def toggle_sharing(self):
+        if self.data_server is not None:
+            self.data_server.close()
+            self.data_server = None
+            self.statusBar().showMessage("共享已停止")
+        else:
+            try:
+                self.data_server = DataServer(self.shared, port=self.share_port.value())
+                self.statusBar().showMessage(f"数据共享已启动 127.0.0.1:{self.share_port.value()}")
+            except OSError as error:
+                self.show_error(str(error))
+        self.share_port.setEnabled(self.data_server is None)
+        self.share_button.setText("停止共享" if self.data_server else "开始共享")
 
     def show_status(self, status):
         uart = status["uart"][0]
@@ -463,6 +506,9 @@ class ProbeWindow(QMainWindow):
                 self.show_error(str(error))
 
     def closeEvent(self, event):
+        if self.data_server is not None:
+            self.data_server.close()
+            self.data_server = None
         if self.thread.isRunning():
             event.ignore()
             if not self.closing:

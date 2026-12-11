@@ -1,0 +1,28 @@
+menu "USB-UART bridge"
+
+config BRIDGE_UART_TX_GPIO
+    int "UART1 TX GPIO"
+    range 0 21
+    default 4
+    help
+        Connect to the target RX (3.3 V logic). Check board wiring before use.
+        GPIO18/19 are reserved for native USB; GPIO12-17 are used by flash.
+
+config BRIDGE_UART_RX_GPIO
+    int "UART1 RX GPIO"
+    range 0 21
+    default 5
+    help
+        Connect to the target TX (3.3 V logic), and connect a common ground.
+        GPIO18/19 are reserved for native USB; GPIO12-17 are used by flash.
+
+config BRIDGE_UART_BAUD_RATE
+    int "UART1 baud rate (8 data bits, no parity, 1 stop bit)"
+    range 1200 3000000
+    default 921600
+    help
+        The USB Serial/JTAG driver does not expose CDC line coding callbacks.
+        Changing the PC serial port baud rate does not change this UART rate.
+        Upper rates require verification with the actual board and target.
+
+endmenu

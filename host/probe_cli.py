@@ -1,4 +1,4 @@
-"""发现设备、读取状态、保存串口日志及四路采集数据。"""
+"""发现设备、读取状态、共享数据并保存串口日志及八路采集数据。"""
 import argparse
 import hashlib
 import json
@@ -10,10 +10,43 @@ if __package__:
     from .probe_client import Client, decode_uart_event
     from .logic_capture import CaptureSession, save_capture
     from .usb_transport import USB, list_devices
+    from .data_server import DataServer, SharedData
 else:
     from probe_client import Client, decode_uart_event
     from logic_capture import CaptureSession, save_capture
     from usb_transport import USB, list_devices
+    from data_server import DataServer, SharedData
+
+
+def share_data(client, port):
+    shared = SharedData()
+    shared.set_device(client.info())
+    shared.set_status(client.status())
+
+    def collect(frame):
+        _, data = decode_uart_event(frame)
+        shared.append_log(frame.channel, data)
+
+    client.on_event = collect
+    server = DataServer(shared, port=port)
+    try:
+        client.set_log_stream(True)
+        print(json.dumps({"host": "127.0.0.1", "port": server.server_address[1]}), flush=True)
+        next_status = time.monotonic() + 1
+        try:
+            while True:
+                if time.monotonic() >= next_status:
+                    shared.set_status(client.status())
+                    next_status = time.monotonic() + 1
+                else:
+                    client.poll_events()
+        except KeyboardInterrupt:
+            pass
+    finally:
+        try:
+            client.set_log_stream(False)
+        finally:
+            server.close()
 
 
 def main():
@@ -34,9 +67,13 @@ def main():
     capture.add_argument("--rate", type=int, default=1000000)
     capture.add_argument("--samples", type=int, default=65536)
     capture.add_argument("--output", type=Path, default=Path("capture.bin"))
+    sharing = commands.add_parser("share", help="在本机 TCP 端口共享设备信息和串口日志")
+    sharing.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     if args.command == "log" and args.seconds <= 0:
         parser.error("seconds必须大于0")
+    if args.command == "share" and not 1024 <= args.port <= 65535:
+        parser.error("端口范围为1024～65535")
     if args.command == "capture" and (not 2000 <= args.rate <= 25000000 or
                                        not 0 < args.samples <= 262144 or args.samples % 8):
         parser.error("rate需为2000~25000000，samples需为8的倍数且不超过262144")
@@ -55,6 +92,8 @@ def main():
         elif args.command == "uart-config":
             client.configure_uart(args.channel, not args.disable, args.baud)
             print(json.dumps(client.status(), indent=2))
+        elif args.command == "share":
+            share_data(client, args.port)
         elif args.command == "log":
             session = {"device": client.info(), "initial_status": client.status(),
                        "channel": args.channel, "timestamp_kind": "主循环出队时间"}

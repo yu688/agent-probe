@@ -12,7 +12,7 @@ if(NOT EXISTS "${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
 endif()
 include("${PICO_SDK_PATH}/external/pico_sdk_import.cmake")
 
-project(rp2350_agent_probe VERSION 0.1.0 LANGUAGES C CXX ASM)
+project(rp2350_agent_probe VERSION 0.3.0 LANGUAGES C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 pico_sdk_init()
@@ -32,7 +32,6 @@ add_executable(agent_probe
     src/usb_descriptors.c
     src/uart_capture.c
     src/logic_capture.c
-    src/esp_spi_buffers.c
 )
 target_include_directories(agent_probe PRIVATE include)
 target_compile_definitions(agent_probe PRIVATE

@@ -1,8 +1,8 @@
-#include "esp_log.h"
+#include "esp_err.h"
+#include "usb_uart_bridge.h"
 
-static const char *const TAG = "agent_coprocessor";
-
+/** @brief Start the ESP32-C3 native USB to UART bridge. */
 void app_main(void)
 {
-    ESP_LOGI(TAG, "ESP32-S3 coprocessor firmware started");
+    ESP_ERROR_CHECK(usb_uart_bridge_start());
 }

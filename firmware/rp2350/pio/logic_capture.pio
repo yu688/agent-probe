@@ -1,10 +1,18 @@
 .program logic_capture
-; 每个采样点使用两条指令，八个四位采样点自动组成一个32位字。
+; 每个采样点使用两条指令，四个八位采样点自动组成一个32位字。
 pull block
 out y, 32
 sample_loop:
-in pins, 4
+in pins, 8
 jmp y-- sample_loop
 irq 0
 halt:
 jmp halt
+
+.program logic_stream
+; 连续采集：in + nop 两条指令，与定长采集一样是2个SM时钟周期一个样本，
+; 因此共用同一套分频换算（实际采样率 = sys_hz * 128 / divider256）。
+.wrap_target
+in pins, 8
+nop
+.wrap

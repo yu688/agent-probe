@@ -1,0 +1,9 @@
+# RP2350 Agent Probe 默认实验标识 CAFE:40F0。
+# 若用 AGENT_USB_VID / AGENT_USB_PID 重新编译固件，这里两个值必须同步修改。
+# 安装：
+#   sudo cp scripts/linux/99-rp2350-agent.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger
+#
+# MODE="0666" 对所有本地用户开放该设备。若只允许 plugdev 组：
+#   GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="40f0", MODE="0666", TAG+="uaccess"

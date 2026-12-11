@@ -14,6 +14,8 @@ class Client:
         self.parser = Parser()
         self.request_id = 0
         self.on_event = on_event
+        # 等待应答期间收到的非日志事件（例如流式数据块）留给后续读取。
+        self.pending = []
 
     def request(self, kind, payload=b"", channel=0, timeout=3):
         # 分配请求号后将整帧编码为字节，通过 USB Bulk OUT 发送。
@@ -36,6 +38,9 @@ class Client:
                     if status:
                         raise RuntimeError(f"设备拒绝命令：status={status}")
                     response = frame.payload[4:]
+                else:
+                    # 流式数据块等主动事件先保存，避免被应答等待过程吞掉。
+                    self.pending.append(frame)
             # 同一USB读取中的应答后面也可能跟着日志，必须全部消费。
             if response is not None:
                 return response
@@ -55,9 +60,14 @@ class Client:
     def set_log_stream(self, enabled):
         self.request(LOG_STREAM, bytes([bool(enabled)]))
 
+    def read_frames(self):
+        """读取一次Bulk IN并解析出全部完整帧，先交付等待应答时暂存的帧。"""
+        pending, self.pending = self.pending, []
+        return pending + self.parser.feed(self.transport.read())
+
     def poll_events(self):
         """读取一批日志事件，与 request 串行使用同一个解析器。"""
-        for frame in self.parser.feed(self.transport.read()):
+        for frame in self.read_frames():
             if frame.kind == UART_DATA and self.on_event:
                 self.on_event(frame)
 

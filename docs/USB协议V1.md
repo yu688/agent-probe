@@ -34,18 +34,21 @@ CRC覆盖头部0~19字节及payload，跳过头部CRC字段。算法为IEEE CRC3
 | 0x11 | CAPTURE_STATUS | 空 | 44字节采集状态 |
 | 0x12 | CAPTURE_READ | capture_id:u32，offset:u32，count:u32 | capture_id:u32，offset:u32，原始数据 |
 | 0x13 | CAPTURE_CANCEL | 空 | 空 |
+| 0x14 | LOGIC_STREAM_START | rate:u32 | actual_rate:u32，stream_id:u32 |
+| 0x15 | LOGIC_STREAM_STOP | 空 | 36字节流式状态 |
+| 0x16 | LOGIC_STREAM_STATUS | 空 | 36字节流式状态 |
 
 默认GP5 / UART1 RX为通道0。通道1对应GP13 / UART0 RX，仅显式启用第二路的构建允许配置；默认构建拒绝该通道配置。UART只支持8N1、1200~1000000 baud，返回STATUS中的实际波特率。
 
 LOG_STREAM初始关闭，UART接收一直运行；打开后推送两个通道中非空的缓冲。无TX发送、目标复位、远程烧录或任意内存访问命令。
 
-CAPTURE_START只支持四路同时、定长即时采集。rate范围2000~25000000，samples范围8~262144且必须整除8；运行中再次启动返回忙。下一次成功启动覆盖上一记录，capture_id递增且跳过0。读取必须指定当前capture_id，count范围1~1012，offset/count必须处于结果范围。只有DONE状态可读；分块读取时主机需独占采集控制权，防止其他客户端覆盖记录。
+CAPTURE_START 支持八路同时、定长即时采集。rate 范围 2000～25000000，samples 范围 8～262144 且必须整除 8；运行中再次启动返回忙。下一次成功启动覆盖上一记录，capture_id 递增且跳过 0。读取必须指定当前 capture_id，count 范围 1～1012，offset/count 按原始字节计数并处于结果范围。只有 DONE 状态可读；分块读取时主机需独占采集控制权，防止其他客户端覆盖记录。
 
 ## INFO 数据
 
 依次为6个u32：capabilities、max_samples、max_rate、sys_hz、uart_a_rx_pin、uart_b_rx_pin；随后17字节以零结尾的板卡序列号，以及6字节以零结尾的版本字符串。
 
-capabilities的bit0=UART监听、bit1=四路即时采集、bit2=第二UART可配置。未启用的DAP、ESP32、边沿触发和TX能力不对外宣称。
+capabilities 的 bit0=UART 监听、bit1=定长即时采集、bit2=第二 UART 可配置、bit3=八路单字节样本格式、bit4=连续流式采集。0.2.0 固件置位 bit3，每个样本一字节；0.3.0 起同时置位 bit4。bit3 为 0 的旧固件按四路双样本打包解析。
 
 ## STATUS 数据
 
@@ -68,10 +71,38 @@ flags bit0表示累计发生过丢弃或UART错误，不表示当前块必然损
 
 state：0空闲、1运行、2完成、3取消、4错误。flags bit0=PIO RX FIFO发生过stall，bit1=任务超时。start/end是CPU时间标记；actual_rate是硬件分频后的平均采样率，不是首沿实测值。
 
-每个采样点4 bit：bit0=GP16，bit1=GP17，bit2=GP18，bit3=GP19。一个字节先取低四位、再取高四位；每8点形成一个32位DMA字。
+0.2.0 固件每个采样点 8 bit，bit0～7 依次对应 GP16～GP23，一个 32 位 DMA 字包含四个按时间先后排列的样本，总字节数等于采样点数。0.1.0 固件每点 4 bit，bit0～3 对应 GP16～GP19，一个字节先取低四位、再取高四位，总字节数等于采样点数的一半。上位机先读取 INFO 的能力位，再检查返回的样本数和字节数。
+
+## 连续流式采集（0.3.0 起）
+
+事件类型 0x41，channel 固定为 0，payload 为：
+
+- `end_us:u64`：该块最后一个样本完成 DMA 时的设备时间，由 DMA 完成中断记录。
+- `first_index:u64`：块首样本自流式启动起的累计序号。
+- `count:u16`：样本数，最多 1000。
+- `flags:u16`：bit0 表示本块之前发生过停顿或丢样。
+- 后续 `count` 字节为样本，每字节一个采样点，bit0～7 对应 GP16～GP23。
+
+主机按 `t(i) = end_us - (count - 1 - i) × 1e6 / actual_rate` 回推每个样本的名义时间。块内样本顺序可信；块与块之间的绝对时间受 USB 调度影响。
+
+流式状态共 36 字节，顺序为 `state:u32`（0 空闲、1 运行）、`actual_rate:u32`、`stream_id:u32`、`gaps:u32`、`flags:u32`、`produced:u64`、`delivered:u64`。`produced` 是 DMA 产生的样本数，`delivered` 是已交给 USB 发送队列的样本数。
+
+约束：
+
+- `rate` 范围 2000～1000000 S/s。八路每点 1 字节，全速 USB 实际可持续约 500 kS/s；1 MS/s 已接近上限，可能出现 gap。
+- 与定长即时采集互斥：任一方运行时启动另一方返回状态 2（忙）。
+- 发送环为 64 KiB。主机消费不及时时固件暂停重装 DMA，PIO FIFO 停顿并累计 gap；缺口期间不产生样本，`first_index` 与时间戳都会不连续，主机不得跨缺口拼接时序。
+- 停止瞬间仍在队列中的尾部样本可能未送达，`produced ≥ delivered` 属正常。
+- USB 断连会终止流式会话并丢弃未发送数据。
 
 ## Windows 接入
 
 接口GUID为 `{7C9B140E-5C85-4783-8B8A-F0BC97913546}`。BOS只包含Microsoft OS 2.0平台能力，vendor request=0x20，wIndex=7。162字节描述符集包含设备级WINUSB Compatible ID与DeviceInterfaceGUIDs多字符串属性。无WebUSB、CDC或DAP接口。
 
 主机参考实现见 `host/winusb_transport.py`；其同步调用加200毫秒管道超时用于初版验证，后续高吞吐服务应采用并行排队的异步读取。
+
+## Linux 接入
+
+Linux 使用 PyUSB 与系统 libusb，不依赖微软 OS 描述符：厂商自定义接口（class 0xFF）没有内核驱动，libusb 直接 claim 接口 0，端点仍为 0x01 / 0x81。设备路径按 `libusb:<bus>:<address>` 生成，重新插拔后需重新扫描。
+
+非 root 用户需要匹配 `CAFE:40F0` 的 udev 规则（见 `scripts/linux/99-rp2350-agent.rules`）；修改 `AGENT_USB_VID` / `AGENT_USB_PID` 后必须同步规则。MACOS 的 libusb 与 Linux 共用同一套 Bulk 读写语义，但 macOS 使用虚拟环境内的 `libusb-package`，Linux 使用发行版的 `libusb-1.0-0`。

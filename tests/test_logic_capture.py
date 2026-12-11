@@ -122,9 +122,42 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(rows[0], ["sample", "time_s", "GP16", "GP17", "GP18", "GP19"])
             self.assertEqual(len(rows), 9)
             self.assertEqual(rows[3], ["2", "0.001", "1", "0", "0", "0"])
-            meta = json.loads(Path(str(csv_path) + ".json").read_text())
+            meta = json.loads(Path(str(csv_path) + ".json").read_text(encoding="utf-8"))
             self.assertEqual(meta["file_sha256"], hashlib.sha256(csv_path.read_bytes()).hexdigest())
             self.assertEqual(meta["sha256"], hashlib.sha256(device.data).hexdigest())
+
+    def test_eight_channel_capture_preserves_high_bits_and_export(self):
+        class EightChannelDevice(CaptureDevice):
+            def info(self):
+                return dict(super().info(), capabilities=11)
+
+            def status_bytes(self):
+                return struct.pack("<7I2Q", self.capture_id, self.state, self.rate, self.rate,
+                                   self.samples, self.samples, self.flags, 10, 20)
+
+            def request(self, kind, payload=b""):
+                reply = super().request(kind, payload)
+                if kind == CAPTURE_START:
+                    self.data = bytes(index % 256 for index in range(self.samples))
+                return reply
+
+        device = EightChannelDevice()
+        session = CaptureSession(device, 1000000, 4096)
+        while session.result is None:
+            session.step()
+        result = session.result
+        self.assertEqual(result.samples(), device.data)
+        self.assertEqual(result.channels, 8)
+        self.assertEqual(result.metadata()["valid_mask"], 255)
+        self.assertEqual(result.metadata()["sample_format"], "u8")
+        self.assertEqual(result.metadata()["pins"], list(range(16, 24)))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "eight.csv"
+            save_capture(result, path, as_csv=True)
+            with path.open(newline="") as stream:
+                rows = list(csv.reader(stream))
+            self.assertEqual(rows[0][-4:], ["GP20", "GP21", "GP22", "GP23"])
+            self.assertEqual(rows[129][-8:], ["0"] * 7 + ["1"])
 
 
 if __name__ == "__main__":

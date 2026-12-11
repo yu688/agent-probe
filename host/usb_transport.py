@@ -11,10 +11,15 @@ elif sys.platform == "darwin":
         from .macos_usb_transport import USB, list_devices
     else:
         from macos_usb_transport import USB, list_devices
+elif sys.platform.startswith("linux"):
+    if __package__:
+        from .linux_usb_transport import USB, list_devices
+    else:
+        from linux_usb_transport import USB, list_devices
 else:
     def list_devices():
-        raise OSError("当前 USB 传输层支持 Windows 和 macOS")
+        raise OSError("当前 USB 传输层支持 Windows、macOS 和 Linux")
 
     class USB:
         def __init__(self, path):
-            raise OSError("当前 USB 传输层支持 Windows 和 macOS")
+            raise OSError("当前 USB 传输层支持 Windows、macOS 和 Linux")

@@ -56,9 +56,9 @@ build_esp32() (
         echo "此构建入口要求 ESP-IDF v6.1。" >&2
         exit 1
     fi
-    idf.py -C "$PROJECT_ROOT/firmware/esp32" -B "$PROJECT_ROOT/build/macos/esp32" \
-        -D "SDKCONFIG=$PROJECT_ROOT/build/macos/esp32/sdkconfig" build
-    echo "构建完成：$PROJECT_ROOT/build/macos/esp32/agent_esp32_coprocessor.bin"
+    idf.py -C "$PROJECT_ROOT/firmware/esp32" -B "$PROJECT_ROOT/build/macos/esp32c3" \
+        -D "SDKCONFIG=$PROJECT_ROOT/build/macos/esp32c3/sdkconfig" build
+    echo "构建完成：$PROJECT_ROOT/build/macos/esp32c3/agent_esp32_coprocessor.bin"
 )
 
 case "$TARGET" in

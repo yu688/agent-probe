@@ -7,11 +7,11 @@
 #include "protocol.h"
 #include "uart_capture.h"
 #include "logic_capture.h"
-#include "esp_spi_buffers.h"
 #include "lwrb/lwrb.h"
 
 #define USB_RX_RING_SIZE (2u * PROTO_MAX_FRAME)
-#define USB_TX_RING_SIZE (4u * PROTO_MAX_FRAME)
+// 流式采集需要吸收主机侧短时停顿，发送环远大于单帧。
+#define USB_TX_RING_SIZE (64u * 1024u)
 #define USB_RX_BUDGET 64u
 
 static proto_parser_t parser;
@@ -20,6 +20,8 @@ static lwrb_t usb_tx;
 static uint8_t usb_rx_data[USB_RX_RING_SIZE + 1u];
 static uint8_t usb_tx_data[USB_TX_RING_SIZE + 1u];
 static uint8_t tx_frame[PROTO_MAX_FRAME];
+// 流式事件帧：20字节元数据 + 最多1000个八路样本。
+static uint8_t stream_payload[20u + AGENT_LOGIC_STREAM_FRAME_SAMPLES];
 static uint32_t tx_sequence;
 static bool log_stream;
 static bool was_mounted;
@@ -70,6 +72,18 @@ static void encode_capture_info(uint8_t *out)
     proto_put_u64(out + 36, info->end_us);
 }
 
+static void encode_stream_info(uint8_t *out)
+{
+    const logic_stream_info_t *stream = logic_stream_info();
+    proto_put_u32(out, stream->state);
+    proto_put_u32(out + 4, stream->actual_rate);
+    proto_put_u32(out + 8, stream->stream_id);
+    proto_put_u32(out + 12, stream->gaps);
+    proto_put_u32(out + 16, stream->flags);
+    proto_put_u64(out + 20, stream->produced);
+    proto_put_u64(out + 28, stream->delivered);
+}
+
 static void command_received(const proto_frame_t *request, void *context)
 {
     // 流式解析器校验整帧后才调用这里，具体参数由各命令检查。
@@ -97,15 +111,15 @@ static void command_received(const proto_frame_t *request, void *context)
                 status = STATUS_BAD_ARGUMENT;
                 break;
             }
-            // 能力位：UART监听、定长即时采集、第二UART可用。
-            proto_put_u32(data, 3u | (AGENT_ENABLE_UART_B ? 4u : 0u));
+            // 能力位：UART监听、定长即时采集、第二UART可用、8位样本格式、连续流式采集。
+            proto_put_u32(data, 27u | (AGENT_ENABLE_UART_B ? 4u : 0u));
             proto_put_u32(data + 4, AGENT_LOGIC_MAX_SAMPLES);
             proto_put_u32(data + 8, AGENT_LOGIC_MAX_RATE);
             proto_put_u32(data + 12, clock_get_hz(clk_sys));
             proto_put_u32(data + 16, AGENT_UART_A_RX_PIN);
             proto_put_u32(data + 20, AGENT_UART_B_RX_PIN);
             pico_get_unique_board_id_string((char *)(data + 24), 17);
-            memcpy(data + 41, "0.1.0", 6);
+            memcpy(data + 41, "0.3.0", 6);
             length = 47;
             break;
         }
@@ -162,7 +176,7 @@ static void command_received(const proto_frame_t *request, void *context)
         }
         case CMD_CAPTURE_START:
         {
-            if(logic_capture_info()->state == CAPTURE_RUNNING)
+            if(logic_capture_info()->state == CAPTURE_RUNNING || logic_stream_active())
             {
                 status = STATUS_BUSY;
             }
@@ -232,6 +246,42 @@ static void command_received(const proto_frame_t *request, void *context)
             }
             break;
         }
+        case CMD_LOGIC_STREAM_START:
+        {
+            if(request->length != 4)
+            {
+                status = STATUS_BAD_ARGUMENT;
+            }
+            else if(!logic_stream_start(proto_get_u32(request->payload)))
+            {
+                // 正在采集或已在流式输出时区分忙与参数错误。
+                status = (logic_capture_info()->state == CAPTURE_RUNNING || logic_stream_active())
+                             ? STATUS_BUSY : STATUS_BAD_ARGUMENT;
+            }
+            else
+            {
+                proto_put_u32(data, logic_stream_info()->actual_rate);
+                proto_put_u32(data + 4, logic_stream_info()->stream_id);
+                length = 8;
+            }
+            break;
+        }
+        case CMD_LOGIC_STREAM_STOP:
+        case CMD_LOGIC_STREAM_STATUS:
+        {
+            if(request->length != 0)
+            {
+                status = STATUS_BAD_ARGUMENT;
+                break;
+            }
+            if(request->type == CMD_LOGIC_STREAM_STOP)
+            {
+                logic_stream_stop();
+            }
+            encode_stream_info(data);
+            length = 36;
+            break;
+        }
         default:
             status = STATUS_UNSUPPORTED;
             break;
@@ -280,6 +330,43 @@ static bool prepare_log_packet(void)
     return false;
 }
 
+static bool prepare_stream_frame(void)
+{
+    if(!logic_stream_active() || lwrb_get_free(&usb_tx) < PROTO_MAX_FRAME)
+    {
+        // 发送环没有整帧空间时保持背压：不消费样本，让PIO FIFO停顿并计入gap。
+        return false;
+    }
+    logic_stream_block_t block;
+    if(!logic_stream_block(&block))
+    {
+        return false;
+    }
+    size_t take = block.count > AGENT_LOGIC_STREAM_FRAME_SAMPLES
+                      ? AGENT_LOGIC_STREAM_FRAME_SAMPLES : block.count;
+    // 一帧只携带块尾之前的部分，时间戳按实际平均采样率回推。
+    size_t trailing = block.count - take;
+    uint64_t end_us = block.end_us -
+                      ((uint64_t)trailing * 1000000u) / logic_stream_info()->actual_rate;
+    proto_put_u64(stream_payload, end_us);
+    proto_put_u64(stream_payload + 8, block.first_index);
+    proto_put_u16(stream_payload + 16, (uint16_t)take);
+    proto_put_u16(stream_payload + 18, (uint16_t)(block.flags & 1u));
+    memcpy(stream_payload + 20, block.data, take);
+    proto_frame_t frame =
+    {
+        .type = EVENT_LOGIC_DATA,
+        .channel = 0,
+        .sequence = tx_sequence++,
+        .length = (uint16_t)(20u + take),
+        .payload = stream_payload
+    };
+    size_t encoded = proto_encode(tx_frame, &frame);
+    lwrb_write(&usb_tx, tx_frame, encoded);
+    logic_stream_advance(take);
+    return true;
+}
+
 static void receive_poll(void)
 {
     // 空间不足时暂停读取，由 TinyUSB 和 USB 端点提供背压。
@@ -315,10 +402,17 @@ static void receive_poll(void)
 
 static void transmit_poll(void)
 {
-    // 响应先入队，只有发完已排队的帧后才准备下一帧日志。
-    if(lwrb_get_full(&usb_tx) == 0 && !prepare_log_packet())
+    // 应答已按命令顺序入队；有空位时再补日志或流式数据帧。
+    for(unsigned attempt = 0; attempt < 2; ++attempt)
     {
-        return;
+        if(lwrb_get_free(&usb_tx) < PROTO_MAX_FRAME)
+        {
+            break;
+        }
+        if(!prepare_log_packet() && !prepare_stream_frame())
+        {
+            break;
+        }
     }
 
     size_t available = tud_vendor_write_available();
@@ -339,7 +433,6 @@ int main(void)
 {
     uart_capture_init();
     logic_capture_init();
-    esp_spi_buffers_init();
     lwrb_init(&usb_rx, usb_rx_data, sizeof(usb_rx_data));
     lwrb_init(&usb_tx, usb_tx_data, sizeof(usb_tx_data));
     tusb_init();
@@ -347,6 +440,7 @@ int main(void)
     {
         tud_task();
         logic_capture_poll();
+        logic_stream_poll();
         bool mounted = tud_mounted();
         if(!mounted)
         {
@@ -354,6 +448,7 @@ int main(void)
             {
                 // USB断连终止会话，日志队列保留；已发出的帧可能未到达主机。
                 logic_capture_cancel();
+                logic_stream_stop();
                 log_stream = false;
                 parser.used = 0;
                 lwrb_reset(&usb_rx);

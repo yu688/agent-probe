@@ -10,7 +10,10 @@ MAX_PAYLOAD = 1024
 HEADER = struct.Struct("<4sBBBBIIHHI")
 INFO, STATUS, UART_CONFIG, LOG_STREAM = 1, 2, 3, 4
 CAPTURE_START, CAPTURE_STATUS, CAPTURE_READ, CAPTURE_CANCEL = range(0x10, 0x14)
+LOGIC_STREAM_START, LOGIC_STREAM_STOP, LOGIC_STREAM_STATUS = range(0x14, 0x17)
 UART_DATA = 0x40
+LOGIC_DATA = 0x41
+CAPABILITY_STREAM = 0x10
 
 
 @dataclass(frozen=True)
@@ -75,3 +78,25 @@ def decode_capture(data):
     names = ("capture_id", "state", "requested_rate", "actual_rate", "samples",
              "bytes", "flags", "start_us", "end_us")
     return dict(zip(names, values))
+
+
+def decode_stream_status(data):
+    if len(data) != 36:
+        raise ValueError("流式状态长度错误")
+    state, actual_rate, stream_id, gaps, flags = struct.unpack_from("<5I", data)
+    produced, delivered = struct.unpack_from("<2Q", data, 20)
+    return {"state": state, "actual_rate": actual_rate, "stream_id": stream_id,
+            "gaps": gaps, "flags": flags, "produced": produced, "delivered": delivered}
+
+
+def decode_logic_event(frame):
+    """把 0x41 事件拆成块元数据与原始八路样本字节。"""
+    if frame.kind != LOGIC_DATA:
+        raise ValueError("不是逻辑流事件")
+    if len(frame.payload) < 20:
+        raise ValueError("逻辑流事件长度错误")
+    end_us, first_index, count, flags = struct.unpack_from("<QQHH", frame.payload)
+    data = frame.payload[20:20 + count]
+    if len(data) != count:
+        raise ValueError("逻辑流事件样本数与声明不符")
+    return end_us, first_index, flags, data

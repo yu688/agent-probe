@@ -23,7 +23,11 @@ enum
     CMD_CAPTURE_STATUS = 0x11,
     CMD_CAPTURE_READ = 0x12,
     CMD_CAPTURE_CANCEL = 0x13,
-    EVENT_UART_DATA = 0x40
+    CMD_LOGIC_STREAM_START = 0x14,
+    CMD_LOGIC_STREAM_STOP = 0x15,
+    CMD_LOGIC_STREAM_STATUS = 0x16,
+    EVENT_UART_DATA = 0x40,
+    EVENT_LOGIC_DATA = 0x41
 };
 
 // 应答 payload 的前四字节是小端状态码，后面才是命令返回的数据。
